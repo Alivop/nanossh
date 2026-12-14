@@ -16,6 +16,7 @@ interface Runtime {
   term: Terminal;
   fit: FitAddon;
   observer: ResizeObserver;
+  escWatch: (e: KeyboardEvent) => void;
 }
 
 const runtime = new Map<string, Runtime>();
@@ -248,6 +249,28 @@ export async function registerTerminal(tabId: string, container: HTMLElement) {
     ta.setAttribute("autocomplete", "off");
   }
 
+  // 中文输入法下 Esc 在 macOS / Chrome 里会报成 keyCode 229，xterm 的合成输入辅助类
+  // 直接吞掉这类 keydown（不触发 onData），vi 里按 Esc 就退不出插入模式。xterm 对普通
+  // Esc 的 onData 是同步派发的：在窗口捕获阶段旁听一次，事件跑完若没看到 ESC 字节就补发，
+  // 既不干扰输入法取消组字，也不会和 xterm 自己发送的输入重复。
+  const escWatch = (e: KeyboardEvent) => {
+    if (e.target !== ta) return;
+    // 输入法可能把 key 报成 "Unidentified"、keyCode 报成 229，但 code 仍是 Escape
+    if (e.key !== "Escape" && e.key !== "Esc" && e.keyCode !== 27 && e.code !== "Escape") return;
+    let sent = false;
+    const probe = term.onData((d) => { if (d.includes("\x1b")) sent = true; });
+    queueMicrotask(() => {
+      probe.dispose();
+      if (sent) return; // xterm 已正常送出 Esc，不重复发
+      const tb = findTab(tabId);
+      if (!tb?.sessionId || tb.status === "failed" || tb.status === "restored") return;
+      term.scrollToBottom();
+      invoke("ssh_write", { id: tb.sessionId, data: toBase64("\x1b") })
+        .catch((err) => toast(t("发送失败：{err}", { err: String(err) }), true));
+    });
+  };
+  window.addEventListener("keydown", escWatch, true);
+
   // OSC 1337 CurrentDir：仅被动接收 shell 自己上报的目录，应用不注入任何探测命令
   term.parser.registerOscHandler(1337, (data) => {
     const m = /^CurrentDir=(.*)$/.exec(data);
@@ -282,7 +305,7 @@ export async function registerTerminal(tabId: string, container: HTMLElement) {
     if (tabsState.activeId === tabId) fitTab(tabId);
   });
   observer.observe(container);
-  runtime.set(tabId, { term, fit, observer });
+  runtime.set(tabId, { term, fit, observer, escWatch });
   try { fit.fit(); } catch { /* 忽略 */ }
 
   if (tab.status === "restored") {
@@ -300,6 +323,7 @@ export function disposeTerminal(tabId: string) {
   const r = runtime.get(tabId);
   if (!r) return;
   r.observer.disconnect();
+  window.removeEventListener("keydown", r.escWatch, true);
   r.term.dispose();
   runtime.delete(tabId);
 }

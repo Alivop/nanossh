@@ -31,8 +31,9 @@
   }
 
   /* ---------- 拖动页签排序（指针自实现：Tauri dragDrop 接管下 HTML5 DnD 不可靠） ----------
-   *  按下记录候选；移动超过 5px 才算拖动（不影响单击切换/双击克隆）；拖动开始时快照
-   *  各页签边界，按指针 x 算插入缝并显示指示条，松开时调 moveTabTo 落位。 */
+   *  按下记录候选；横向移动超过 8px 才算拖动（纯上下抖动不算，避免单击被误判成拖动）。
+   *  拖动开始时快照各页签边界，按指针 x 算插入缝；若落点仍是原位或紧邻位（moveTabTo
+   *  会 no-op），松开时不算拖动，单击照常切换页签。 */
 
   let press = $state({ x: 0, y: 0, id: "" });
   let dragId: string | null = $state(null);
@@ -66,7 +67,8 @@
   function onWindowMouseMove(e: MouseEvent) {
     if (!press.id) return;
     if (!dragId) {
-      if (Math.abs(e.clientX - press.x) < 5 && Math.abs(e.clientY - press.y) < 5) return;
+      // 页签只按横向位移判定拖动：触控板单击常伴随几像素抖动，纵向移动更不该触发排序
+      if (Math.abs(e.clientX - press.x) < 8) return;
       listEl = document.querySelector(".tabbar__list");
       const els = [...(listEl?.querySelectorAll(".tab") ?? [])] as HTMLElement[];
       if (!els.some((el) => el.dataset.tabId === press.id)) { press.id = ""; return; }
@@ -83,16 +85,26 @@
     if (e.clientX > lr.right - 24) listEl!.scrollLeft += 12;
     else if (e.clientX < lr.left + 24) listEl!.scrollLeft -= 12;
     dropIdx = gapIndexAt(e.clientX);
-    dropX = gapXOf(dropIdx) - lr.left + listEl!.scrollLeft;
+    const from = tabsState.list.findIndex((tb) => tb.id === dragId);
+    // 落点仍是原位（或紧邻位）时不会真排序，指示条也不显示，免得误以为在拖动
+    const noop = dropIdx === from || dropIdx === from + 1;
+    dropX = noop ? null : gapXOf(dropIdx) - lr.left + listEl!.scrollLeft;
   }
 
   function endDrag(apply: boolean) {
-    if (apply && dragId) moveTabTo(dragId, dropIdx);
+    const from = dragId ? tabsState.list.findIndex((tb) => tb.id === dragId) : -1;
+    const willMove = !!apply && from >= 0 && dropIdx !== from && dropIdx !== from + 1;
+    if (willMove) moveTabTo(dragId!, dropIdx);
     dragId = null;
     dropX = null;
     press.id = "";
-    // click 在 mouseup 之后触发：等它先跳过，再复位标记
-    setTimeout(() => (draggedThisPress = false), 0);
+    if (willMove) {
+      // 真排序发生了：click 在 mouseup 之后触发，等它先跳过再复位标记
+      setTimeout(() => (draggedThisPress = false), 0);
+    } else {
+      // 只是单击（或拖回原位）：让紧随其后的 click 正常切换页签
+      draggedThisPress = false;
+    }
   }
 
   function onWindowMouseUp() {
