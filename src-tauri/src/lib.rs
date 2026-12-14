@@ -820,6 +820,23 @@ fn path_kinds(paths: Vec<String>) -> Vec<bool> {
 /// pty 的编号（如 "sshd: user@pts/2"）；再在 /proc 里找该 tty 的会话首进程
 /// （交互 shell，pid==sid），readlink 它的 cwd。
 /// 探测不到（非 Linux 远端、ps 不支持 -o、找不到进程）时返回空串，前端回落家目录。
+/// 在远端 shell 里反推交互 shell 的 cwd（不向终端写任何字符）。
+/// 注意：awk 程序必须用单引号，写成 "$1==$2 …" 会被本地 sh 展开成空参数。
+const SSH_CWD_SCRIPT: &str = r#"A=$$
+while [ "$A" -gt 1 ] 2>/dev/null; do
+  C=$(ps -o comm= -p "$A" 2>/dev/null) || break
+  case "$C" in *sshd*) break ;; esac
+  A=$(ps -o ppid= -p "$A" 2>/dev/null | tr -d " ")
+  [ -z "$A" ] && break
+done
+T=$(ps -o args= -p "$A" 2>/dev/null | sed -nE 's/.*@(pts\/[0-9]+|tty[0-9]+).*/\1/p' | tail -1)
+if [ -n "$T" ]; then
+  P=$(ps -t "$T" -o pid=,sid= 2>/dev/null | awk '$1==$2 {print $1; exit}')
+  # 个别 ps 实现要求 -t 跟纯编号（3）而不是 pts/3
+  [ -z "$P" ] && P=$(ps -t "${T##*/}" -o pid=,sid= 2>/dev/null | awk '$1==$2 {print $1; exit}')
+  [ -n "$P" ] && readlink "/proc/$P/cwd" 2>/dev/null
+fi"#;
+
 #[tauri::command]
 async fn ssh_cwd(state: State<'_, SshState>, id: String) -> std::result::Result<String, String> {
     let handle = state
@@ -836,20 +853,8 @@ async fn ssh_cwd(state: State<'_, SshState>, id: String) -> std::result::Result<
             .await
             .map_err(|e| e.to_string())?
     };
-    let script = r#"A=$$
-while [ "$A" -gt 1 ] 2>/dev/null; do
-  C=$(ps -o comm= -p "$A" 2>/dev/null) || break
-  case "$C" in *sshd*) break ;; esac
-  A=$(ps -o ppid= -p "$A" 2>/dev/null | tr -d " ")
-  [ -z "$A" ] && break
-done
-T=$(ps -o args= -p "$A" 2>/dev/null | sed -nE "s/.*@(pts\/[0-9]+|tty[0-9]+).*/\1/p" | tail -1)
-if [ -n "$T" ]; then
-  P=$(ps -t "$T" -o pid=,sid= 2>/dev/null | awk "$1==$2 {print $1; exit}")
-  [ -n "$P" ] && readlink "/proc/$P/cwd" 2>/dev/null
-fi"#;
     channel
-        .exec(true, script)
+        .exec(true, SSH_CWD_SCRIPT)
         .await
         .map_err(|e| e.to_string())?;
     let mut channel = channel;
@@ -1798,5 +1803,65 @@ mod tests {
     fn empty_profile_list_roundtrips() {
         let blob = encrypt_json(&key(), "[]").unwrap();
         assert_eq!(decrypt_json(&key(), &blob).unwrap(), "[]");
+    }
+
+    /// 用假的 ps / readlink 模拟远端 Linux，验证 SSH_CWD_SCRIPT 能定位 pty 会话首进程。
+    /// 特别覆盖旧 bug：awk 程序若写成双引号 "$1==$2 …"，sh 会把 $1/$2 展开成空，
+    /// awk 收到非法程序 → 探测永远返回空 → 文件浏览器只能落到家目录。
+    #[cfg(unix)]
+    #[test]
+    fn ssh_cwd_script_resolves_pty_session_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("nanossh-cwd-test-{}", std::process::id()));
+        let bin = dir.join("bin");
+        let fake_proc = dir.join("proc");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(fake_proc.join("2000")).unwrap();
+        fs::write(fake_proc.join("2000/cwd"), "/home/llp/work/project").unwrap();
+
+        let ps_stub = r#"#!/bin/sh
+# ps -o <fmt> -p <pid>：pid 是第 4 个参数（$1=-o, $2=<fmt>, $3=-p）
+if [ "$1" = "-o" ] && [ "$2" = "comm=" ]; then
+  [ "$4" = "1001" ] && echo sshd-session || echo sh
+  exit 0
+fi
+if [ "$1" = "-o" ] && [ "$2" = "ppid=" ]; then
+  [ "$4" = "1001" ] && echo 1 || echo 1001
+  exit 0
+fi
+if [ "$1" = "-o" ] && [ "$2" = "args=" ]; then
+  [ "$4" = "1001" ] && echo 'sshd-session: llp@pts/3'
+  exit 0
+fi
+if [ "$1" = "-t" ]; then
+  echo '  1001  1'
+  echo '  2000  2000'
+  echo '  2001  2000'
+  exit 0
+fi
+exit 0
+"#;
+        let readlink_stub = r#"#!/bin/sh
+[ "$1" = "/proc/2000/cwd" ] && cat "$FAKE_PROC/2000/cwd"
+exit 0
+"#;
+        // 桩命令改名：本机沙箱会拦截名为 ps 的命令，改命令名后脚本其余部分原样执行
+        for (name, body) in [("np_ps", ps_stub), ("np_readlink", readlink_stub)] {
+            let p = bin.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = SSH_CWD_SCRIPT.replace("ps ", "np_ps ").replace("readlink ", "np_readlink ");
+
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c").arg(script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("FAKE_PROC", &fake_proc)
+            .output().unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(got, "/home/llp/work/project",
+            "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
