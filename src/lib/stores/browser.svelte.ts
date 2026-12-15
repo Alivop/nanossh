@@ -4,7 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ui, toast, closePanels, closeModal } from "./ui.svelte";
 import { t } from "../i18n.svelte";
-import { activeTab, tabsState, installCwdHook, hasCwdHook } from "./tabs.svelte";
+import { activeTab, tabsState, CWD_QUERY_SCRIPT, toBase64 } from "./tabs.svelte";
 import type { DirListing, FsEntry, Tab } from "../types";
 
 const SFTP_LOCAL_DIR_KEY = "nanossh-sftp-local-dir";
@@ -159,18 +159,23 @@ export function selectedFiles(side: Side): string[] {
 }
 
 /** 解析 SSH 页签交互 shell 的当前目录。
- *  主路径：连接后向 shell 注入 cwd 上报 hook（见 installCwdHook），它用 OSC 1337
- *  把 $PWD 送进 tab.cwd，每次 cd 后提示符出现即刷新——不依赖 /proc / ps / sshd 标题。
- *  兜底：hook 尚未回报时，才用后端的 /proc 进程树探测（老版 Linux 仍有机会命中）。 */
+ *  主路径：向 shell 发一条短查询命令（只用内建 printf），shell 用 OSC 1337 回报
+ *  $PWD 给前端 OSC handler 写入 tab.cwd，命令自己抹掉回显行——不碰 shell 环境、
+ *  不依赖 /proc / ps / sshd 标题，登录终端保持干净。
+ *  兜底：OSC 没回来（如 shell 正忙 / 非 Unix 远端）才用后端 /proc 进程树探测。 */
 export async function resolveRemoteCwd(tab: Tab): Promise<string> {
   if (tab.kind !== "ssh" || !tab.sessionId) return "";
-  if (!hasCwdHook(tab.sessionId)) await installCwdHook(tab);
-  if (tab.cwd) return tab.cwd;
-  // hook 注入后 shell 会立即上报一次；等它回来（含 SSH 往返）
-  for (let i = 0; i < 15 && !tab.cwd; i++) {
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  if (tab.cwd) return tab.cwd;
+  try {
+    await invoke("ssh_write", {
+      id: tab.sessionId,
+      data: toBase64(CWD_QUERY_SCRIPT + "\n"),
+    });
+    // 等 shell 回报 OSC（含 SSH 往返）
+    for (let i = 0; i < 15 && !tab.cwd; i++) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    if (tab.cwd) return tab.cwd;
+  } catch { /* 查询发送失败，走兜底 */ }
   try {
     return (await invoke<string>("ssh_cwd", { id: tab.sessionId })) || "";
   } catch { /* 探测失败（非 Linux 远端等）回落到家目录 */ return ""; }

@@ -120,41 +120,11 @@ export function toBase64(text: string): string {
   return btoa(bin);
 }
 
-/** 让交互 shell 每次显示提示符时用 OSC 1337 上报 $PWD，前端 OSC handler 写入 tab.cwd。
- *  只依赖 shell 内建 printf：不读 /proc、不依赖 ps/sshd 进程标题，任意 Unix 远端可用。
- *  bash 用 PROMPT_COMMAND，zsh 用 precmd_functions，其它 POSIX shell 用 PS1 命令替换。 */
-export const CWD_HOOK_SCRIPT = [
-  "__ns_cwd(){ printf '\\033]1337;CurrentDir=%s\\007' \"$PWD\"; };",
-  'if [ -n "$BASH_VERSION" ]; then',
-  '  case ";$PROMPT_COMMAND;" in *";__ns_cwd;"*) ;; *) PROMPT_COMMAND="__ns_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}";; esac;',
-  'elif [ -n "$ZSH_VERSION" ]; then',
-  "  precmd_functions+=(__ns_cwd);",
-  "else",
-  "  PS1='$(__ns_cwd)'\"$PS1\";",
-  "fi; __ns_cwd",
-].join(" ");
-
-/** 已注入 hook 的 sessionId（重连会换 id，旧条目自然失效） */
-const cwdHookInstalled = new Set<string>();
-
-export function hasCwdHook(sid: string | null): boolean {
-  return !!sid && cwdHookInstalled.has(sid);
-}
-
-/** 向交互 shell 注入 cwd 上报 hook；非 SSH 或已注入则跳过。 */
-export async function installCwdHook(tab: Tab): Promise<boolean> {
-  const sid = tab.sessionId;
-  if (!sid || tab.kind !== "ssh" || tab.status !== "connected") return false;
-  if (cwdHookInstalled.has(sid)) return false;
-  cwdHookInstalled.add(sid);
-  try {
-    await invoke("ssh_write", { id: sid, data: toBase64(CWD_HOOK_SCRIPT + "\n") });
-    return true;
-  } catch {
-    cwdHookInstalled.delete(sid);
-    return false;
-  }
-}
+/** 按需查询 shell 当前目录：让 shell 用 OSC 1337 回报 $PWD，随后用 ANSI 抹掉这一行回显。
+ *  只依赖 shell 内建 printf，不修改 shell 环境（PROMPT_COMMAND/PS1），登录时终端保持干净。
+ *  只在打开 SFTP / 拖拽上传时发送，不会污染历史记录之外的界面。 */
+export const CWD_QUERY_SCRIPT =
+  "printf '\\033]1337;CurrentDir=%s\\007' \"$PWD\"; printf '\\033[1A\\033[2K\\033[B'";
 
 export function fromBase64(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -407,15 +377,6 @@ export async function establish(tab: Tab) {
     toast(isLocal ? t("本地终端已启动") : t("已连接：{title}", { title: tab.title }));
     fitTab(tab.id);
     if (tabsState.activeId === tab.id) focusTab(tab.id);
-    if (!isLocal) {
-      // 等 shell 跑完启动脚本再装 cwd 上报 hook；失败不影响连接本身，
-      // 打开 SFTP 时还会再尝试一次（见 resolveRemoteCwd）。
-      setTimeout(() => {
-        if (tab.sessionId === sessionId && tab.status === "connected") {
-          installCwdHook(tab).catch(() => {});
-        }
-      }, 700);
-    }
   } catch (err) {
     tab.sessionId = null;
     tab.status = "failed";
