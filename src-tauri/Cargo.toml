@@ -1,6 +1,6 @@
 [package]
 name = "nanossh"
-version = "1.0.0"
+version = "1.0.1"
 description = "NanoSSH - 跨平台多页签 SSH 客户端"
 edition = "2021"
 rust-version = "1.77.2"
