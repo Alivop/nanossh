@@ -4,7 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ui, toast, closePanels, closeModal } from "./ui.svelte";
 import { t } from "../i18n.svelte";
-import { activeTab, tabsState } from "./tabs.svelte";
+import { activeTab, tabsState, installCwdHook, hasCwdHook } from "./tabs.svelte";
 import type { DirListing, FsEntry, Tab } from "../types";
 
 const SFTP_LOCAL_DIR_KEY = "nanossh-sftp-local-dir";
@@ -158,13 +158,19 @@ export function selectedFiles(side: Side): string[] {
     .map((e) => e.path);
 }
 
-/** 解析 SSH 页签交互 shell 的当前目录（不向终端写任何字符）：
- *  优先用 shell 自己通过 OSC 1337 上报的 tab.cwd（有 shell integration 时每条
- *  提示符都会刷新）；没有则在同一条 SSH 连接上开 exec 通道，用 /proc 找到该
- *  pty 的会话首进程并 readlink 它的 cwd（见后端 ssh_cwd）。拿不到返回空串。 */
+/** 解析 SSH 页签交互 shell 的当前目录。
+ *  主路径：连接后向 shell 注入 cwd 上报 hook（见 installCwdHook），它用 OSC 1337
+ *  把 $PWD 送进 tab.cwd，每次 cd 后提示符出现即刷新——不依赖 /proc / ps / sshd 标题。
+ *  兜底：hook 尚未回报时，才用后端的 /proc 进程树探测（老版 Linux 仍有机会命中）。 */
 export async function resolveRemoteCwd(tab: Tab): Promise<string> {
-  if (tab.cwd) return tab.cwd;
   if (tab.kind !== "ssh" || !tab.sessionId) return "";
+  if (!hasCwdHook(tab.sessionId)) await installCwdHook(tab);
+  if (tab.cwd) return tab.cwd;
+  // hook 注入后 shell 会立即上报一次；等它回来（含 SSH 往返）
+  for (let i = 0; i < 15 && !tab.cwd; i++) {
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  if (tab.cwd) return tab.cwd;
   try {
     return (await invoke<string>("ssh_cwd", { id: tab.sessionId })) || "";
   } catch { /* 探测失败（非 Linux 远端等）回落到家目录 */ return ""; }
