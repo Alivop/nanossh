@@ -7,8 +7,31 @@
   } from "$lib/stores/tabs.svelte";
   import { hoverOpen, hoverClose } from "$lib/panels";
   import { t } from "$lib/i18n.svelte";
+  import { tick } from "svelte";
 
   let addBtn: HTMLButtonElement;
+  let tabListEl: HTMLDivElement;
+
+  /** 新增/切换/排序页签后，把活动页签滚进横向可视区（页签栏溢出时）。
+   *  读取 ids 建立对列表顺序与长度的依赖，拖动排序后也会重新对齐。 */
+  $effect(() => {
+    const activeId = tabsState.activeId;
+    const ids = tabsState.list.map((tb) => tb.id);
+    if (!activeId || !ids.includes(activeId)) return;
+    void tick().then(() => {
+      const list = tabListEl;
+      if (!list) return;
+      const el = list.querySelector<HTMLElement>(`[data-tab-id="${activeId}"]`);
+      if (!el) return;
+      const pad = 8;
+      const left = el.offsetLeft;
+      const right = left + el.offsetWidth;
+      const viewLeft = list.scrollLeft;
+      const viewRight = viewLeft + list.clientWidth;
+      if (left < viewLeft) list.scrollTo({ left: Math.max(0, left - pad), behavior: "smooth" });
+      else if (right > viewRight) list.scrollTo({ left: right - list.clientWidth + pad, behavior: "smooth" });
+    });
+  });
 
   function onTabClick(e: MouseEvent, id: string) {
     const el = e.target as HTMLElement;
@@ -119,7 +142,7 @@
 <svelte:window onmousemove={onWindowMouseMove} onmouseup={onWindowMouseUp} onkeydown={onWindowKeyDown} />
 
 <nav class="tabbar">
-  <div class="tabbar__list">
+  <div class="tabbar__list" bind:this={tabListEl}>
     {#each tabsState.list as tab (tab.id)}
       <div
         class={tab.id === tabsState.activeId ? "tab is-active" : "tab"}

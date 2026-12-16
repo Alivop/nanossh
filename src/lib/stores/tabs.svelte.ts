@@ -394,9 +394,11 @@ export async function reconnect(tab: Tab) {
     tab.sessionId = null;
     try { await invoke("ssh_close", { id: old }); } catch { /* 已断开 */ }
   }
+  // 光标处立刻写出重连提示，并滚到底部确保切回页签时可见
+  runtime.get(tab.id)?.term.scrollToBottom();
   writeTab(tab.id, tab.kind === "local"
     ? `\r\n\x1b[90m${t("正在重新打开本地终端…")}\x1b[0m\r\n`
-    : `\r\n\x1b[90m${t("正在重新连接…")}\x1b[0m\r\n`);
+    : `\r\n\x1b[90m${t("正在重新连接中…")}\x1b[0m\r\n`);
   await establish(tab);
 }
 
@@ -450,6 +452,7 @@ export function createTab(
 export function activateTab(id: string) {
   const tab = findTab(id);
   if (!tab) return;
+  const wasActive = tabsState.activeId === id;
   tabsState.activeId = id;
   requestAnimationFrame(() => {
     fitTab(id);
@@ -458,6 +461,12 @@ export function activateTab(id: string) {
   setStatus(tab.status === "connected" ? t("已连接 {title}", { title: tab.title }) : t("就绪"));
   // 恢复的页签：切换到它时自动连接；启动恢复过程中由 restoreTabs 统一处理活动页签
   if (tab.status === "restored" && !restoringTabs) void establish(tab);
+  // 掉线的 SSH：从别的页签切回时自动重连，光标处会写出"正在重新连接中…"。
+  // 已是当前页签时不重连（避免反复点同一页签重复建连）；断网标记的页签等网络恢复提示。
+  if (!wasActive && tab.kind !== "local" && tab.status === "failed"
+      && !restoringTabs && !netDownTabs.has(tab.id)) {
+    void reconnect(tab);
+  }
 }
 
 /** 拖动页签排序：把 id 移到列表第 to 个位置（0..list.length，含"放到末尾"）。

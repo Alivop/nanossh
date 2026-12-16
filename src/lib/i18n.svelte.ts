@@ -233,7 +233,7 @@ const EN: Record<string, string> = {
   "本地终端启动失败": "Local terminal failed to start",
   "连接失败：{title}": "Connection failed: {title}",
   "正在重新打开本地终端…": "Reopening local terminal…",
-  "正在重新连接…": "Reconnecting…",
+  "正在重新连接中…": "Reconnecting…",
   "已连接 {title}": "Connected {title}",
   "已克隆会话：{title}": "Session cloned: {title}",
   "已复制标题：{title}": "Title copied: {title}",
