@@ -1,7 +1,7 @@
 {
   "name": "nanossh",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "NanoSSH - 跨平台多页签 SSH 客户端（Tauri 2）",
   "scripts": {
